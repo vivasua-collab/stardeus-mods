@@ -1,0 +1,6 @@
+# Build intermediates are never tracked. The per-mod project files
+# (.vscode/mod.csproj) and the distributable DLLs (Libraries/*.dll)
+# stay in the repository; PDBs and obj/ output do not.
+**/.vscode/obj/
+**/.vscode/bin/
+*.pdb
