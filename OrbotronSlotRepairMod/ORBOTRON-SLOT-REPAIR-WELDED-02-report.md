@@ -3,6 +3,15 @@
 **Моды:** OrbotronSlotRepairMod 0.1.2 → **0.2.0**, FriendlyRobotCoreExtractionMod 0.1.0 → **0.2.0**.
 **Версия игры:** Stardeus 0.15.11b. **Ветка:** `orbotron-welded-part-recovery-02` (поверх `orbotron-welded-part-removal-01`, HEAD того основания — `cfeae1f`; merge в main не выполнялся — передача владельцу для аудита и игрового теста).
 
+### Коммиты ветки
+
+| SHA | Коммит |
+|---|---|
+| `d3d160b` | Orbotron Slot Repair 0.2.0: destructive welded recovery with material cost |
+| `4a0edbc` | Friendly Robot Core Extraction 0.2.0: welded Orbotron Core recovery |
+| `dc2b817` | Add .gitignore and untrack build intermediates |
+| `66af72a`+ | Add ORBOTRON-SLOT-REPAIR-WELDED-02 report (+ актуализация списка коммитов; SHA последнего — `git log` / финальное сообщение владельцу) |
+
 ## 1. Что сделано (по разделам ТЗ)
 
 | Раздел ТЗ | Реализация |
