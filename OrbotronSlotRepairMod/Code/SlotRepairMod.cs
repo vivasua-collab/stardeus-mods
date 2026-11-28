@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using HarmonyLib;
@@ -6,7 +7,9 @@ using Game.CodeGen;
 using Game.Components;
 using Game.Constants;
 using Game.Data;
+using Game.Systems.Crafting;
 using Game.Systems.Creatures;
+using Game.Systems.Inventory;
 using Game.Systems.AI;
 using Game.Systems.BodyParts;
 using Game.Systems.Creatures.Surgeries;
@@ -19,11 +22,18 @@ using UnityEngine;
 namespace Game.OrbotronSlotRepairMod {
     internal static class SlotRepairIds {
         internal const byte RepairDestroyedSlot = 8;
-        internal const byte RemoveWeldedPart = 9;
+        // 9 is taken by the FriendlyRobotCoreExtractionMod Safe Core Extraction.
+        internal const byte RemoveWeldedPart = 10;
         internal const string ModId = "OrbotronSlotRepairMod";
         internal const string ResearchId = "Research/Robotics/BodySlotRepair";
         internal const string OrbotronSpeciesId = "Orbotron";
+        internal const string OrbotronProductDefId = "Beings/Orbotron01";
         internal const string RemoveWeldedPartKey = "orbotron.slotrepair.removeWeldedPart";
+        internal const string WeldedCostMissingKey = "orbotron.slotrepair.weldedCostMissing";
+        // Destructive recovery costs a quarter of a fresh Orbotron (per material,
+        // rounded up) and takes twice as long as a regular part replacement.
+        internal const float WeldedRemovalCostFraction = 0.25f;
+        internal const float WeldedRemovalSpeedMultiplier = 0.5f;
 
         internal static bool IsOrbotron(BeingData being) {
             return being?.Species != null
@@ -33,7 +43,10 @@ namespace Game.OrbotronSlotRepairMod {
         internal static bool IsWeldedRemovablePart(BodyPartSlot slot) {
             return slot != null && !slot.IsPartRemoved
                 && slot.InstalledDef != null && slot.State != null
-                && slot.State.IsWelded && slot.Type.IsRemovable;
+                && slot.State.IsWelded && slot.Type.IsRemovable
+                // A welded Core (mind holder) must never be destroyed; it can only
+                // leave through the FriendlyRobotCoreExtractionMod safe procedure.
+                && !slot.HoldsMind && slot.Type.Id != "Core";
         }
     }
 
@@ -282,6 +295,169 @@ namespace Game.OrbotronSlotRepairMod {
         }
     }
 
+    // Atomic material debit for destructive recovery, following the vanilla
+    // all-or-nothing sale pattern (InventorySys.TrySell, STA-1693): count every
+    // material first (Available already respects reservations), then take; roll
+    // back in reverse if any take comes short, so storage is never left half spent.
+    internal sealed class WeldedRecoveryCost {
+        private readonly struct TakeEntry {
+            internal readonly IMatStorage Storage;
+            internal readonly MatType Type;
+            internal readonly int Amount;
+
+            internal TakeEntry(IMatStorage storage, MatType type, int amount) {
+                Storage = storage;
+                Type = type;
+                Amount = amount;
+            }
+        }
+
+        private readonly List<TakeEntry> taken = new();
+
+        internal bool ConsumedAnything => taken.Count > 0;
+
+        internal bool TryConsume(GameState s, string productDefId, float fraction,
+                out string failReason) {
+            failReason = null;
+            if (s == null || s.Sys?.Inventory == null) {
+                failReason = "No material storage system is available.";
+                return false;
+            }
+
+            Craftable recipe = null;
+            foreach (var c in Craftable.All) {
+                if (c != null && c.Ingredients != null && c.Ingredients.Length > 0
+                        && string.Equals(c.ProductDefId, productDefId,
+                            StringComparison.Ordinal)) {
+                    recipe = c;
+                    break;
+                }
+            }
+            if (recipe == null) {
+                failReason = "No crafting recipe found to derive the recovery cost from.";
+                return false;
+            }
+
+            var costs = new List<(MatType type, int amount)>();
+            foreach (var ingredient in recipe.Ingredients) {
+                if (ingredient.Type == null) {
+                    failReason = "The crafting recipe has an unknown material type.";
+                    return false;
+                }
+                var amount = Mathf.CeilToInt(ingredient.StackSize * fraction);
+                if (amount < 1) { continue; }
+                costs.Add((ingredient.Type, amount));
+            }
+            if (costs.Count < 1) {
+                failReason = "The crafting recipe has no usable materials.";
+                return false;
+            }
+
+            var storages = s.Sys.Inventory.Storages;
+            if (storages == null || storages.Count < 1) {
+                failReason = "No material storages are available.";
+                return false;
+            }
+
+            foreach (var (type, amount) in costs) {
+                var available = 0;
+                foreach (var storage in storages) {
+                    if (storage == null || !storage.Entity.IsActive) { continue; }
+                    available += storage.Available(type);
+                }
+                if (available < amount) {
+                    failReason = string.Format(SlotRepairIds.WeldedCostMissingKey.T(),
+                        $"{type.NameT} x{amount}");
+                    return false;
+                }
+            }
+
+            foreach (var (type, amount) in costs) {
+                var need = amount;
+                foreach (var storage in storages) {
+                    if (need < 1) { break; }
+                    if (storage == null || !storage.Entity.IsActive) { continue; }
+                    var avail = storage.Available(type);
+                    if (avail < 1) { continue; }
+                    var took = storage.Take(type, null, Mathf.Min(need, avail), null);
+                    if (took > 0) {
+                        taken.Add(new TakeEntry(storage, type, took));
+                        need -= took;
+                    }
+                }
+                if (need > 0) {
+                    Rollback(s);
+                    failReason = string.Format(SlotRepairIds.WeldedCostMissingKey.T(),
+                        $"{type.NameT} x{amount}");
+                    return false;
+                }
+            }
+
+            foreach (var (type, amount) in costs) {
+                s.Sig.MatConsumed.Send(type, amount);
+            }
+            return true;
+        }
+
+        // Return everything taken, in reverse order. A remainder means a storage
+        // filled up mid-rollback - logged, nothing else can be done about it.
+        internal void Rollback(GameState s) {
+            for (var i = taken.Count - 1; i >= 0; i--) {
+                var entry = taken[i];
+                if (entry.Storage == null || !entry.Storage.Entity.IsActive) {
+                    D.Warn("[OrbotronSlotRepairMod] Rollback skipped an inactive storage for {0}.",
+                        entry.Type?.NameT ?? "?");
+                    continue;
+                }
+                var remainder = entry.Storage.Store(entry.Type, null, entry.Amount, null);
+                if (remainder > 0) {
+                    D.Warn("[OrbotronSlotRepairMod] Rollback of {0} x{1} left {2} unstored.",
+                        entry.Type?.NameT ?? "?", entry.Amount, remainder);
+                }
+            }
+            taken.Clear();
+        }
+    }
+
+    // The welded recovery takes twice as long as a regular part replacement. The
+    // stock operationSpeed is computed once in OnConfig from the duration tunable;
+    // the multiplier is applied only around each progress tick (the sole place the
+    // vanilla code advances opProgress), so the device field keeps its vanilla
+    // value for every other operation and the operator speed/efficiency upgrades
+    // in the same line keep working untouched.
+    [HarmonyPatch(typeof(BodyModSpotComp), "AfterTickGrid")]
+    internal static class WeldedPartSpeedPatch {
+        private static readonly FieldInfo SpeedField =
+            AccessTools.Field(typeof(BodyModSpotComp), "operationSpeed");
+        private static readonly FieldInfo OpTypeField =
+            AccessTools.Field(typeof(BodyModSpotComp), "opType");
+
+        internal static float BaseSpeed() {
+            return (1f / (Tunables.BodyPartReplacementDurationHours * Consts.TicksPerHour))
+                * 10f;
+        }
+
+        private static void Prefix(BodyModSpotComp __instance, ref float __state) {
+            __state = float.NaN;
+            if (SpeedField == null || OpTypeField == null) { return; }
+            var opType = OpTypeField.GetValue(__instance);
+            if (opType == null || !(opType is SurgicalOpType)
+                    || (byte)(SurgicalOpType)opType != SlotRepairIds.RemoveWeldedPart) {
+                return;
+            }
+            __state = (float)SpeedField.GetValue(__instance);
+            SpeedField.SetValue(__instance,
+                BaseSpeed() * SlotRepairIds.WeldedRemovalSpeedMultiplier);
+        }
+
+        private static void Finalizer(BodyModSpotComp __instance, Exception __exception,
+                ref float __state) {
+            if (float.IsNaN(__state) || SpeedField == null) { return; }
+            SpeedField.SetValue(__instance, __state);
+            __state = float.NaN;
+        }
+    }
+
     [HarmonyPatch]
     internal static class SlotRepairFinalizePatch {
         private static MethodInfo TargetMethod() {
@@ -329,11 +505,12 @@ namespace Game.OrbotronSlotRepairMod {
             result = Enum.ToObject(method.ReturnType, value);
         }
 
-        // Extract a welded part through the vanilla removal routine. The welded flag
-        // blocks CanRemovePart, so it is lifted only for the duration of the call and
-        // restored if the removal fails: an installed part must never silently lose
-        // its welded status. canFail:false keeps the surgical failure roll out, so the
-        // extraction itself cannot weld the part again.
+        // Destructive recovery: the welded part is extracted through the vanilla
+        // removal routine and then destroyed - it never reaches the out port. The
+        // emptied slot is restored for reuse the same way Repair Damaged Slot does.
+        // A welded Core or any mind-holding part is excluded upstream
+        // (IsWeldedRemovablePart) and must only leave through the
+        // FriendlyRobotCoreExtractionMod safe procedure, never be destroyed.
         private static bool RemoveWeldedProcedure(object __instance,
                 ref string failReason, ref object __result) {
             var patient = AccessTools.Property(typeof(BodyModSpotComp), "Patient")
@@ -354,43 +531,111 @@ namespace Game.OrbotronSlotRepairMod {
                 return false;
             }
 
-            var weldedFlags = slot.State.Flags;
-            slot.State.Flags = weldedFlags & ~BodyPartStateFlags.Welded;
-
-            var operatable = AccessTools.Field(typeof(BodyModSpotComp), "operatable")
-                ?.GetValue(__instance) as OperatableDeviceComp;
-            var worker = operatable?.Operator?.Data;
-            var wasAlive = slot.Body.IsAlive;
             var s = AccessTools.Field(__instance.GetType(), "S")
                 ?.GetValue(__instance) as GameState;
-            var removed = slot.TryRemovePart(s, out var spawnedPart, worker,
-                false, out _, false, (SurgicalOpType)SlotRepairIds.RemoveWeldedPart);
 
-            if (!removed) {
-                slot.State.Flags = weldedFlags;
-                failReason = T.OperationFailed;
+            // Materials are verified and consumed before any slot change, so a
+            // shortfall leaves the part welded, installed and completely untouched.
+            var cost = new WeldedRecoveryCost();
+            if (!cost.TryConsume(s, SlotRepairIds.OrbotronProductDefId,
+                    SlotRepairIds.WeldedRemovalCostFraction, out var costFail)) {
+                failReason = costFail ?? T.OperationFailed;
                 SetOutcome(ref __result, 2);
                 return false;
             }
 
-            // Mirror the vanilla Remove finalize path (BodyModSpotComp): death notice
-            // when the removal was fatal, then the out-port eject and orphan detach.
-            if (wasAlive && !slot.Body.IsAlive) {
-                var performer = worker?.Mind.LinkToShortName ?? T.Unknown;
-                var msg = T.DeathByBodyPartRemovalRobo_V2.F(performer,
-                    spawnedPart?.Definition.CodexLink ?? slot.Type.NameT);
-                slot.Body.Owner.Mind.OnDeath(msg, G.Ticks);
-            }
-            if (spawnedPart != null) {
-                AccessTools.Method(typeof(BodyModSpotComp), "EjectRemovedPart")
-                    ?.Invoke(__instance, new object[] { spawnedPart });
-            }
-            AccessTools.Method(typeof(BodyModSpotComp), "EjectOrphanedParts")
-                ?.Invoke(__instance, new object[] { slot });
+            var weldedFlags = slot.State.Flags;
+            var operatable = AccessTools.Field(typeof(BodyModSpotComp), "operatable")
+                ?.GetValue(__instance) as OperatableDeviceComp;
+            var worker = operatable?.Operator?.Data;
+            var wasAlive = slot.Body.IsAlive;
 
-            failReason = null;
-            SetOutcome(ref __result, 1);
-            return false;
+            Obj spawnedPart = null;
+            var extracted = false;
+            var orphansDone = false;
+            try {
+                // Lift only the Welded bit for the duration of the vanilla call:
+                // CanRemovePart otherwise rejects welded parts. canFail:false keeps
+                // the surgical failure roll out, so the extraction cannot weld the
+                // part again or roll any other complication.
+                slot.State.Flags = weldedFlags & ~BodyPartStateFlags.Welded;
+                var removed = slot.TryRemovePart(s, out spawnedPart, worker,
+                    false, out _, false, (SurgicalOpType)SlotRepairIds.RemoveWeldedPart);
+                if (!removed) {
+                    // The part is still installed: refund and restore the welded
+                    // status exactly as it was - nothing was gained, nothing lost.
+                    cost.Rollback(s);
+                    if (slot.InstalledDef != null && slot.State != null) {
+                        slot.State.Flags = weldedFlags;
+                    }
+                    failReason = T.OperationFailed;
+                    SetOutcome(ref __result, 2);
+                    return false;
+                }
+                extracted = true;
+
+                // Mirror the vanilla Remove finalize tail: the death notice first,
+                // then the orphaned child parts detach through the vanilla path.
+                if (wasAlive && !slot.Body.IsAlive) {
+                    var performer = worker?.Mind.LinkToShortName ?? T.Unknown;
+                    var msg = T.DeathByBodyPartRemovalRobo_V2.F(performer,
+                        spawnedPart?.Definition.CodexLink ?? slot.Type.NameT);
+                    slot.Body.Owner.Mind.OnDeath(msg, G.Ticks);
+                }
+                AccessTools.Method(typeof(BodyModSpotComp), "EjectOrphanedParts")
+                    ?.Invoke(__instance, new object[] { slot });
+                orphansDone = true;
+
+                // Destructive recovery: destroy the extracted part through the
+                // standard object destruction. It is not ejected to the out port.
+                if (spawnedPart != null && spawnedPart.IsActive) {
+                    s?.Objs.Destroy(spawnedPart, true);
+                }
+
+                // The slot is confirmed empty (TryRemovePart cleared InstalledDef
+                // and State, and set IsPartRemoved) - clear a destroyed-slot flag
+                // the same way Repair Damaged Slot does, so the socket is reusable.
+                if (slot.IsDestroyed && slot.IsPartRemoved && slot.InstalledDef == null) {
+                    slot.IsDestroyed = false;
+                    AccessTools.Method(slot.Body.GetType(), "CheckCondition")
+                        ?.Invoke(slot.Body, new object[] { false });
+                }
+
+                failReason = null;
+                SetOutcome(ref __result, 1);
+                return false;
+            } catch (Exception ex) {
+                D.LogEx(ex, "Welded part recovery failed for slot {0}", slotId);
+                if (!extracted) {
+                    // Extraction did not happen: refund and restore the welded
+                    // status if the part is still installed. Flags never go back
+                    // into an empty slot.
+                    cost.Rollback(s);
+                    if (slot.InstalledDef != null && slot.State != null) {
+                        slot.State.Flags = weldedFlags;
+                    }
+                } else {
+                    // Extraction happened: the materials stay spent and the part is
+                    // condemned - finish the cleanup instead of leaving it halfway.
+                    if (!orphansDone) {
+                        AccessTools.Method(typeof(BodyModSpotComp), "EjectOrphanedParts")
+                            ?.Invoke(__instance, new object[] { slot });
+                    }
+                    try {
+                        if (spawnedPart != null && spawnedPart.IsActive) {
+                            s?.Objs.Destroy(spawnedPart, true);
+                        }
+                    } catch (Exception ex2) {
+                        D.LogEx(ex2, "Could not destroy the extracted welded part.");
+                    }
+                    if (slot.IsDestroyed && slot.IsPartRemoved && slot.InstalledDef == null) {
+                        slot.IsDestroyed = false;
+                    }
+                }
+                failReason = T.OperationFailed;
+                SetOutcome(ref __result, 2);
+                return false;
+            }
         }
     }
 }
