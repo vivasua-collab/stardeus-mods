@@ -68,29 +68,42 @@ namespace Game.FriendlyRobotCoreExtractionMod {
 
     // Atomic material debit for welded Core recovery, following the vanilla
     // all-or-nothing sale pattern (InventorySys.TrySell, STA-1693): count every
-    // material first (Available already respects reservations), then take; roll
-    // back in reverse if any take comes short, so storage is never left half spent.
-    // A local copy of the OrbotronSlotRepairMod helper - the two mods are compiled
-    // and shipped independently.
+    // material first, then take; roll back if any take comes short, so storage is
+    // never left half spent. A local copy of the OrbotronSlotRepairMod helper -
+    // the two mods are compiled and shipped independently.
+    //
+    // Reservation-aware by design: MatStorageComp.Available() stops subtracting
+    // reservations once a storage holds more than 20 units of a type, so it is
+    // never used here. Both the pre-check and the take go through UsableAmount
+    // (raw count minus reservations, floored at zero) and the take is capped at
+    // that amount, so a reserved unit can never be consumed. A material pile that
+    // a worker is carrying is neither counted nor taken: its carrier may spend it
+    // elsewhere before the surgery completes.
+    //
+    // The rollback does not depend on the storages the materials were taken from
+    // (an exhausted pile is destroyed by the vanilla Exhaust() between take and
+    // rollback): the refund goes to any active colony storage that accepts the
+    // material, and whatever no storage takes is spawned as a fresh pile through
+    // the standard EntityUtils.SpawnRawMaterial near the hub's out port. Nothing
+    // is silently lost, and a partial take is refunded in full.
     internal sealed class WeldedRecoveryCost {
-        private readonly struct TakeEntry {
-            internal readonly IMatStorage Storage;
-            internal readonly MatType Type;
-            internal readonly int Amount;
+        private readonly List<MatType> takenTypes = new();
+        private readonly Dictionary<MatType, int> takenTotals = new();
 
-            internal TakeEntry(IMatStorage storage, MatType type, int amount) {
-                Storage = storage;
-                Type = type;
-                Amount = amount;
+        // The only place a usable material amount is computed, shared by the
+        // pre-check and the take.
+        private static int UsableAmount(IMatStorage storage, MatType type) {
+            if (storage == null || !storage.Entity.IsActive) { return 0; }
+            if (storage is UnstoredMatComp pile && !pile.IsTakeableWithoutWorker) {
+                return 0;
             }
+            var raw = storage.AvailableWithoutReservation(type);
+            if (raw < 1) { return 0; }
+            return Mathf.Max(0, raw - storage.ReservedAmt(type));
         }
 
-        private readonly List<TakeEntry> taken = new();
-
-        internal bool ConsumedAnything => taken.Count > 0;
-
         internal bool TryConsume(GameState s, string productDefId, float fraction,
-                out string failReason) {
+                int refundPos, out string failReason) {
             failReason = null;
             if (s == null || s.Sys?.Inventory == null) {
                 failReason = "No material storage system is available.";
@@ -135,8 +148,7 @@ namespace Game.FriendlyRobotCoreExtractionMod {
             foreach (var (type, amount) in costs) {
                 var available = 0;
                 foreach (var storage in storages) {
-                    if (storage == null || !storage.Entity.IsActive) { continue; }
-                    available += storage.Available(type);
+                    available += UsableAmount(storage, type);
                 }
                 if (available < amount) {
                     failReason = $"Not enough materials for the welded Core recovery: "
@@ -149,17 +161,18 @@ namespace Game.FriendlyRobotCoreExtractionMod {
                 var need = amount;
                 foreach (var storage in storages) {
                     if (need < 1) { break; }
-                    if (storage == null || !storage.Entity.IsActive) { continue; }
-                    var avail = storage.Available(type);
+                    // Same computation as the pre-check, so a reservation that
+                    // appeared in between cannot make this take overdraw.
+                    var avail = UsableAmount(storage, type);
                     if (avail < 1) { continue; }
                     var took = storage.Take(type, null, Mathf.Min(need, avail), null);
                     if (took > 0) {
-                        taken.Add(new TakeEntry(storage, type, took));
+                        RecordTake(type, took);
                         need -= took;
                     }
                 }
                 if (need > 0) {
-                    Rollback();
+                    Rollback(s, refundPos);
                     failReason = $"Not enough materials for the welded Core recovery: "
                         + $"{type.NameT} x{amount}";
                     return false;
@@ -172,23 +185,56 @@ namespace Game.FriendlyRobotCoreExtractionMod {
             return true;
         }
 
-        // Return everything taken, in reverse order. A remainder means a storage
-        // filled up mid-rollback - logged, nothing else can be done about it.
-        internal void Rollback() {
-            for (var i = taken.Count - 1; i >= 0; i--) {
-                var entry = taken[i];
-                if (entry.Storage == null || !entry.Storage.Entity.IsActive) {
-                    D.Warn("[FriendlyRobotCoreExtractionMod] Rollback skipped an inactive storage for {0}.",
-                        entry.Type?.NameT ?? "?");
-                    continue;
+        private void RecordTake(MatType type, int amount) {
+            if (takenTotals.TryGetValue(type, out var current)) {
+                takenTotals[type] = current + amount;
+            } else {
+                takenTypes.Add(type);
+                takenTotals[type] = amount;
+            }
+        }
+
+        // Return everything taken, aggregated per material type. First through the
+        // colony storages that accept it, then - whatever no storage can take -
+        // as a fresh pile at the refund position (the hub's out port or the
+        // patient's position). A pile destroyed mid-operation (vanilla Exhaust)
+        // can no longer lose the refund: nothing here refers to the original
+        // storages.
+        internal void Rollback(GameState s, int refundPos) {
+            var storages = s?.Sys?.Inventory?.Storages;
+            foreach (var type in takenTypes) {
+                var remaining = takenTotals.TryGetValue(type, out var amount)
+                    ? amount : 0;
+                if (remaining < 1) { continue; }
+                if (storages != null) {
+                    foreach (var storage in storages) {
+                        if (remaining < 1) { break; }
+                        if (storage == null || !storage.Entity.IsActive) { continue; }
+                        // Same rule as the take: a carried pile is not a target.
+                        if (storage is UnstoredMatComp carried
+                                && !carried.IsTakeableWithoutWorker) {
+                            continue;
+                        }
+                        if (!storage.WillAccept(type, remaining, out var some)
+                                && !some) { continue; }
+                        remaining = storage.Store(type, null, remaining, null);
+                    }
                 }
-                var remainder = entry.Storage.Store(entry.Type, null, entry.Amount, null);
-                if (remainder > 0) {
-                    D.Warn("[FriendlyRobotCoreExtractionMod] Rollback of {0} x{1} left {2} unstored.",
-                        entry.Type?.NameT ?? "?", entry.Amount, remainder);
+                if (remaining > 0 && refundPos != 0) {
+                    var spawned = EntityUtils.SpawnRawMaterial(type, remaining,
+                        refundPos, 0.1f, true, true);
+                    if (spawned != null) {
+                        remaining = 0;
+                        s.Sig.MatProduced.Send(type, amount);
+                    }
+                }
+                if (remaining > 0) {
+                    D.Err("[FriendlyRobotCoreExtractionMod] Refund of {0} x{1} failed; the materials are lost.",
+                        type?.NameT ?? "?", remaining);
                 }
             }
-            taken.Clear();
+            takenTypes.Clear();
+            takenTotals.Clear();
         }
     }
 
@@ -387,8 +433,12 @@ namespace Game.FriendlyRobotCoreExtractionMod {
                     || being.Species.IsBiological) { return; }
 
             var weldedCore = CoreExtractionIds.IsWeldedOrbotronCore(slot, being);
+            // CanRemovePart keeps the plain button honest: a welded Core of any
+            // other species fails both this check and the welded branch (which is
+            // Orbotron-only), so such a Core gets no button at all instead of one
+            // that always fails when the operation is ordered.
             var plainCore = !slot.IsDestroyed && !slot.IsPartRemoved
-                && slot.InstalledDef != null;
+                && slot.InstalledDef != null && slot.CanRemovePart(false);
             if (!weldedCore && !plainCore) { return; }
 
             if (weldedCore) {
@@ -499,20 +549,39 @@ namespace Game.FriendlyRobotCoreExtractionMod {
             var s = AccessTools.Field(__instance.GetType(), "S")
                 ?.GetValue(__instance) as GameState;
 
+            // Where refunded materials go if no storage takes them back: the
+            // hub's out port, else the patient's position.
+            var refundPos = ResolveRefundPos(__instance, patient);
+
             // Materials are verified and consumed before any slot change, so a
             // shortfall leaves the Core welded, installed and completely untouched.
             var cost = new WeldedRecoveryCost();
             if (!cost.TryConsume(s, CoreExtractionIds.OrbotronProductDefId,
-                    CoreExtractionIds.WeldedCoreCostFraction, out var costFail)) {
+                    CoreExtractionIds.WeldedCoreCostFraction, refundPos, out var costFail)) {
                 failReason = costFail ?? "Welded Core recovery failed.";
                 SetOutcome(ref __result, 2);
                 return false;
             }
 
-            var weldedFlags = slot.State.Flags;
-            var extracted = false;
+            // Everything from the successful debit on is one transaction: the
+            // captures, the flag lift, the vanilla removal, the orphan detach and
+            // the slot restore all run inside the try, and any exception lands in
+            // the reconcile handler - which reads the actual slot state instead of
+            // trusting which line threw.
+            BodyPartStateFlags weldedFlags = default;
+            var stateCaptured = false;
+            BodyPartDef removeDef = null;
+            BodyPartState stateBefore = null;
             try {
                 WeldedCoreRecovery.ExtractionInProgress = true;
+                weldedFlags = slot.State.Flags;
+                removeDef = slot.InstalledDef;
+                stateBefore = slot.State;
+                stateCaptured = true;
+
+                // Lift only the Welded bit: CanRemovePart otherwise rejects welded
+                // parts. The failure-roll patches keep the vanilla Remove path from
+                // rolling any complication against the mind holder.
                 slot.State.Flags = weldedFlags & ~BodyPartStateFlags.Welded;
                 var method = AccessTools.Method(typeof(BodyModSpotComp),
                     "PerformActionOnBodyPartSlot");
@@ -520,16 +589,10 @@ namespace Game.FriendlyRobotCoreExtractionMod {
                 var success = method != null && (bool)method.Invoke(__instance, args);
                 failReason = args[3] as string;
                 if (!success) {
-                    // Still installed: refund and put the welded status back
-                    // exactly as it was.
-                    cost.Rollback();
-                    if (slot.InstalledDef != null && slot.State != null) {
-                        slot.State.Flags = weldedFlags;
-                    }
-                    SetOutcome(ref __result, 2);
-                    return false;
+                    return ReconcileFailedCoreRecovery(s, __instance, slot,
+                        weldedFlags, stateCaptured, removeDef, stateBefore,
+                        cost, refundPos, null, ref failReason, ref __result);
                 }
-                extracted = true;
 
                 // The slot is confirmed empty (TryRemovePart cleared InstalledDef
                 // and State, and set IsPartRemoved) - clear a destroyed-slot flag
@@ -543,22 +606,111 @@ namespace Game.FriendlyRobotCoreExtractionMod {
                 SetOutcome(ref __result, 1);
                 return false;
             } catch (Exception ex) {
+                return ReconcileFailedCoreRecovery(s, __instance, slot,
+                    weldedFlags, stateCaptured, removeDef, stateBefore,
+                    cost, refundPos, ex, ref failReason, ref __result);
+            } finally {
+                WeldedCoreRecovery.ExtractionInProgress = false;
+            }
+        }
+
+        // One reconcile handler for every failure after the debit: the vanilla
+        // removal returning false, or any exception thrown by the captures, the
+        // flag lift, the removal itself, the orphan detach or the slot restore.
+        // It decides from the actual slot state: an exception inside the vanilla
+        // call can leave the slot emptied even though the call never returned.
+        private static bool ReconcileFailedCoreRecovery(GameState s,
+                object __instance, BodyPartSlot slot, BodyPartStateFlags weldedFlags,
+                bool stateCaptured, BodyPartDef removeDef, BodyPartState stateBefore,
+                WeldedRecoveryCost cost, int refundPos, Exception ex,
+                ref string failReason, ref object __result) {
+            if (ex != null) {
                 D.LogEx(ex, "Welded Core recovery failed for slot {0}", slot.Id);
-                if (!extracted) {
-                    // The Core was not extracted: refund and restore the welded
-                    // status if it is still installed. Flags never go back into an
-                    // empty slot, and an extracted Core is never destroyed here.
-                    cost.Rollback();
-                    if (slot.InstalledDef != null && slot.State != null) {
-                        slot.State.Flags = weldedFlags;
-                    }
+            }
+
+            var emptied = slot.IsPartRemoved && slot.InstalledDef == null;
+            if (!emptied) {
+                // Nothing was extracted: refund in full and restore the welded
+                // status if the Core is still installed. Flags never go back into
+                // an empty slot. The restore only runs when the original flags
+                // were actually captured - if the capture itself died, nothing
+                // was modified and there is nothing to put back.
+                cost.Rollback(s, refundPos);
+                if (stateCaptured && slot.InstalledDef != null && slot.State != null) {
+                    slot.State.Flags = weldedFlags;
                 }
                 failReason = "Welded Core recovery failed.";
                 SetOutcome(ref __result, 2);
                 return false;
-            } finally {
-                WeldedCoreRecovery.ExtractionInProgress = false;
             }
+
+            // The slot was actually emptied - the extraction happened even though
+            // the vanilla call did not return normally. The spent materials stay
+            // spent (the Core is out and must not be re-extracted), the welded flag
+            // is never written into the empty slot, and the remaining cleanup
+            // finishes here. The Core is never destroyed in any branch: finish the
+            // missing handover instead.
+            try {
+                AccessTools.Method(typeof(BodyModSpotComp), "EjectOrphanedParts")
+                    ?.Invoke(__instance, new object[] { slot });
+            } catch (Exception ex2) {
+                D.LogEx(ex2, "Could not detach the orphaned child parts.");
+            }
+
+            // If the vanilla call died before ejecting the Core, find it again: its
+            // body part state instance is unique to the removed Core. Then send it
+            // through the standard out-port eject, same as the vanilla tail.
+            var coreObj = FindExtractedCore(s, removeDef, stateBefore);
+            if (coreObj != null && coreObj.IsActive) {
+                try {
+                    AccessTools.Method(typeof(BodyModSpotComp), "EjectRemovedPart")
+                        ?.Invoke(__instance, new object[] { coreObj });
+                } catch (Exception ex2) {
+                    D.LogEx(ex2, "Could not eject the extracted Core through the out port.");
+                }
+            }
+
+            // Restore the emptied slot for reuse, the same way the success path does.
+            if (slot.IsDestroyed && slot.IsPartRemoved && slot.InstalledDef == null) {
+                slot.IsDestroyed = false;
+                AccessTools.Method(slot.Body.GetType(), "CheckCondition")
+                    ?.Invoke(slot.Body, new object[] { false });
+            }
+
+            failReason = "Welded Core recovery failed.";
+            SetOutcome(ref __result, 2);
+            return false;
+        }
+
+        // The vanilla call died before handing out the extracted Core. The Core
+        // object carries the removed part's unique BodyPartState instance
+        // (ObjData.BodyPartState), so it can be found again through the object
+        // definition associated with the removed BodyPartDef.
+        private static Obj FindExtractedCore(GameState s, BodyPartDef removeDef,
+                BodyPartState stateBefore) {
+            if (s?.Map == null || removeDef?.Def == null || stateBefore == null) {
+                return null;
+            }
+            if (!s.Map.TryAllByDef(removeDef.Def, out var byDef) || byDef == null) {
+                return null;
+            }
+            foreach (var entity in byDef.Values) {
+                if (entity is Obj obj && obj.IsActive && obj.Data != null
+                        && obj.Data.BodyPartState == stateBefore
+                        && obj.Data.BodyPart == removeDef) {
+                    return obj;
+                }
+            }
+            return null;
+        }
+
+        private static int ResolveRefundPos(object __instance, Being patient) {
+            try {
+                var device = __instance as BodyModSpotComp;
+                var outPort = device?.Tile?.Transform?.OutPort ?? 0;
+                if (outPort != 0) { return outPort; }
+            } catch { /* reflection-free access; fall through on any surprise */ }
+            return patient?.PosIdx ?? 0;
         }
 
         private static void SetOutcome(ref object result, int value) {

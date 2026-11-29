@@ -1,4 +1,4 @@
-# Friendly Robot Safe Core Extraction Test (0.2.0)
+# Friendly Robot Safe Core Extraction Test (0.2.1)
 
 Target game: **Stardeus 0.15.11**.
 
@@ -23,7 +23,7 @@ A failed surgical extraction can leave the Core `Welded` (`BodyPartStateFlags.We
 
 - Applies **only** to a welded `Core` slot that holds a mind, on a friendly non-biological being of the **Orbotron** species. Other species keep the plain behavior (which fails on welded Cores as before); there is deliberately no destructive fallback.
 - Requires **both** research nodes: `Research/Robotics/SafeCoreExtraction` (this mod) and `Research/Robotics/BodySlotRepair` (Orbotron Slot Repair). A plain, unwelded Core still requires only Safe Core Extraction.
-- Costs **half of a fresh Orbotron**, derived at runtime from the Orbotron crafting recipe (`Craftable.All`, product `Beings/Orbotron01`) — per material, rounded up. With the 0.15.11b recipe that is: 2× Titanium Plate, 5× Gears, 2× Lead Plate, 2× Silicon Wafers, 5× Transistors, 4× Microchips, 3× Copper Wire. Materials are verified and consumed at the Assembly Hub when the operation completes (all-or-nothing with rollback); a shortfall aborts with a message and leaves the Core welded, installed and untouched.
+- Costs **half of a fresh Orbotron**, derived at runtime from the Orbotron crafting recipe (`Craftable.All`, product `Beings/Orbotron01`) — per material, rounded up. With the 0.15.11b recipe that is: 2× Titanium Plate, 5× Gears, 2× Lead Plate, 2× Silicon Wafers, 5× Transistors, 4× Microchips, 3× Copper Wire. Materials are verified and consumed at the Assembly Hub when the operation completes (all-or-nothing with rollback: only unreserved units are counted, and a refund that no storage accepts spawns as a fresh material pile at the hub's out port); a shortfall aborts with a message and leaves the Core welded, installed and untouched.
 - Takes **four times** as long as a regular part replacement; a plain unwelded Core keeps the original speed. Operator efficiency and hub upgrades keep working as in vanilla.
 - Temporarily lifts **only** the `Welded` flag (with the original flags put back if the extraction does not happen), then runs the existing vanilla removal path (`PerformActionOnBodyPartSlot`), so the death notice, out-port eject and orphan detach behave exactly as in vanilla. The failure roll stays disabled for the whole call — a rolled complication must never weld, cripple or destroy a mind holder.
 - The extracted Core leaves through the standard out port with its quality, state and Mind intact. It is **never destroyed**.
@@ -84,4 +84,5 @@ Do not test on the only copy of a valuable save. Removing mods that add research
 - User-confirmed local C# build (2026-11-25): the tested Safe Core Extraction revision was built against the local Stardeus 0.15.11b Managed assemblies.
 - In-game runtime (2026-11-25): the user confirmed that Safe Core Extraction works correctly after the failure-prevention change. The previous issue where the extracted Core was marked damaged is resolved in the tested build.
 - The 0.2.0 welded Orbotron Core recovery is a fresh local build: 0 errors / 5 known MSB3277 warnings. In-game validation is pending — see the joint report ORBOTRON-SLOT-REPAIR-WELDED-02-report.md in the OrbotronSlotRepairMod folder.
+- The 0.2.1 transaction/exception fixes (reservation-aware cost counting, storage-independent rollback with pile respawn, post-extraction reconcile handler, plain-core button gated on `CanRemovePart`) are a fresh local build: 0 errors / 5 known MSB3277 warnings. In-game validation is pending — see ORBOTRON-SLOT-REPAIR-WELDED-03-report.md in the OrbotronSlotRepairMod folder.
 - `tools/stardeus validate`: **not run**.
