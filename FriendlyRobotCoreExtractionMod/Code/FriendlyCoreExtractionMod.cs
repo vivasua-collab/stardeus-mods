@@ -64,13 +64,30 @@ namespace Game.FriendlyRobotCoreExtractionMod {
     // this flag and keep that from ever reaching the mind holder.
     internal static class WeldedCoreRecovery {
         internal static bool ExtractionInProgress;
+
+        // The extracted Core object, captured by the TryRemovePart postfix while
+        // the vanilla Remove tail ejects it. The auto-dispose guard checks this
+        // reference so only the recovered Core itself is protected - orphan
+        // ejects and every other disposal order keep vanilla behavior.
+        internal static Obj ExtractedCore;
+
+        // Set while the recovery is handing out the extracted Core - either the
+        // vanilla eject inside PerformActionOnBodyPartSlot (extraction in
+        // progress) or the reconcile handler's own eject after an exception. The
+        // auto-dispose guard is active in both windows; this is the same safe
+        // output path for both scenarios.
+        internal static bool CoreHandoverActive;
     }
 
     // Atomic material debit for welded Core recovery, following the vanilla
     // all-or-nothing sale pattern (InventorySys.TrySell, STA-1693): count every
     // material first, then take; roll back if any take comes short, so storage is
-    // never left half spent. A local copy of the OrbotronSlotRepairMod helper -
-    // the two mods are compiled and shipped independently.
+    // never left half spent. Both the check and the take run on a stable snapshot
+    // of the storage list, because fully taking a pile removes it from the live
+    // list mid-iteration (vanilla Exhaust -> RemoveFromInventory), and the whole
+    // debit is exception-safe: a mid-transaction failure refunds what was taken
+    // and refuses the operation. A local copy of the OrbotronSlotRepairMod
+    // helper - the two mods are compiled and shipped independently.
     //
     // Reservation-aware by design: MatStorageComp.Available() stops subtracting
     // reservations once a storage holds more than 20 units of a type, so it is
@@ -145,38 +162,60 @@ namespace Game.FriendlyRobotCoreExtractionMod {
                 return false;
             }
 
-            foreach (var (type, amount) in costs) {
-                var available = 0;
-                foreach (var storage in storages) {
-                    available += UsableAmount(storage, type);
-                }
-                if (available < amount) {
-                    failReason = $"Not enough materials for the welded Core recovery: "
-                        + $"{type.NameT} x{amount}";
-                    return false;
-                }
-            }
+            // Work on a stable snapshot of the storage list: fully taking a pile
+            // destroys it, and the vanilla UnstoredMatComp.Exhaust() ->
+            // RemoveFromInventory() removes that storage from the live
+            // Inventory.Storages list mid-iteration, which throws
+            // InvalidOperationException in a plain foreach. The snapshot fixes the
+            // storage set for both the pre-check and the take; an already
+            // destroyed storage simply reports a usable amount of 0 (UsableAmount
+            // checks Entity.IsActive), so the remaining storages keep being
+            // processed after a pile disappears.
+            var snapshot = storages.ToArray();
 
-            foreach (var (type, amount) in costs) {
-                var need = amount;
-                foreach (var storage in storages) {
-                    if (need < 1) { break; }
-                    // Same computation as the pre-check, so a reservation that
-                    // appeared in between cannot make this take overdraw.
-                    var avail = UsableAmount(storage, type);
-                    if (avail < 1) { continue; }
-                    var took = storage.Take(type, null, Mathf.Min(need, avail), null);
-                    if (took > 0) {
-                        RecordTake(type, took);
-                        need -= took;
+            try {
+                foreach (var (type, amount) in costs) {
+                    var available = 0;
+                    foreach (var storage in snapshot) {
+                        available += UsableAmount(storage, type);
+                    }
+                    if (available < amount) {
+                        failReason = $"Not enough materials for the welded Core recovery: "
+                            + $"{type.NameT} x{amount}";
+                        return false;
                     }
                 }
-                if (need > 0) {
-                    Rollback(s, refundPos);
-                    failReason = $"Not enough materials for the welded Core recovery: "
-                        + $"{type.NameT} x{amount}";
-                    return false;
+
+                foreach (var (type, amount) in costs) {
+                    var need = amount;
+                    foreach (var storage in snapshot) {
+                        if (need < 1) { break; }
+                        // Same computation as the pre-check, so a reservation that
+                        // appeared in between cannot make this take overdraw.
+                        var avail = UsableAmount(storage, type);
+                        if (avail < 1) { continue; }
+                        var took = storage.Take(type, null, Mathf.Min(need, avail), null);
+                        if (took > 0) {
+                            RecordTake(type, took);
+                            need -= took;
+                        }
+                    }
+                    if (need > 0) {
+                        failReason = $"Not enough materials for the welded Core recovery: "
+                            + $"{type.NameT} x{amount}";
+                        Rollback(s, refundPos);
+                        return false;
+                    }
                 }
+            } catch (Exception ex) {
+                // The debit died mid-transaction (an unexpected failure while a
+                // pile was being exhausted or a storage was updating): refund
+                // whatever was already taken and refuse the operation - never
+                // continue half-spent, never report a completed consumption.
+                D.LogEx(ex, "[FriendlyRobotCoreExtractionMod] Material debit failed mid-transaction.");
+                Rollback(s, refundPos);
+                failReason = "The material debit was interrupted and rolled back; the recovery cannot continue.";
+                return false;
             }
 
             foreach (var (type, amount) in costs) {
@@ -194,47 +233,68 @@ namespace Game.FriendlyRobotCoreExtractionMod {
             }
         }
 
-        // Return everything taken, aggregated per material type. First through the
-        // colony storages that accept it, then - whatever no storage can take -
-        // as a fresh pile at the refund position (the hub's out port or the
-        // patient's position). A pile destroyed mid-operation (vanilla Exhaust)
-        // can no longer lose the refund: nothing here refers to the original
-        // storages.
+        // Return everything taken, aggregated per material type (in reverse take
+        // order). First through the colony storages that accept it, then - whatever
+        // no storage can take - as a fresh pile at the refund position (the hub's
+        // out port or the patient's position). A pile destroyed mid-operation
+        // (vanilla Exhaust) can no longer lose the refund: nothing here refers to
+        // the original storages.
+        //
+        // Never throws and never returns anything twice: each type is removed from
+        // the ledger before it is refunded, so a refund that fails is logged with
+        // the exact unreturned amount and a repeated Rollback call is a no-op.
         internal void Rollback(GameState s, int refundPos) {
             var storages = s?.Sys?.Inventory?.Storages;
-            foreach (var type in takenTypes) {
-                var remaining = takenTotals.TryGetValue(type, out var amount)
-                    ? amount : 0;
-                if (remaining < 1) { continue; }
-                if (storages != null) {
-                    foreach (var storage in storages) {
-                        if (remaining < 1) { break; }
-                        if (storage == null || !storage.Entity.IsActive) { continue; }
-                        // Same rule as the take: a carried pile is not a target.
-                        if (storage is UnstoredMatComp carried
-                                && !carried.IsTakeableWithoutWorker) {
-                            continue;
+            // Snapshot for the same reason as in TryConsume: refunding materials
+            // can spawn a fresh pile, which adds a storage to the live list.
+            var snapshot = storages?.ToArray();
+            while (takenTypes.Count > 0) {
+                var type = takenTypes[takenTypes.Count - 1];
+                takenTypes.RemoveAt(takenTypes.Count - 1);
+                var amount = takenTotals.TryGetValue(type, out var taken) ? taken : 0;
+                takenTotals.Remove(type);
+                if (amount < 1) { continue; }
+
+                var remaining = amount;
+                try {
+                    if (snapshot != null) {
+                        foreach (var storage in snapshot) {
+                            if (remaining < 1) { break; }
+                            if (storage == null || !storage.Entity.IsActive) { continue; }
+                            // Same rule as the take: a carried pile is not a target.
+                            if (storage is UnstoredMatComp carried
+                                    && !carried.IsTakeableWithoutWorker) {
+                                continue;
+                            }
+                            if (!storage.WillAccept(type, remaining, out var some)
+                                    && !some) { continue; }
+                            remaining = storage.Store(type, null, remaining, null);
                         }
-                        if (!storage.WillAccept(type, remaining, out var some)
-                                && !some) { continue; }
-                        remaining = storage.Store(type, null, remaining, null);
                     }
-                }
-                if (remaining > 0 && refundPos != 0) {
-                    var spawned = EntityUtils.SpawnRawMaterial(type, remaining,
-                        refundPos, 0.1f, true, true);
-                    if (spawned != null) {
-                        remaining = 0;
-                        s.Sig.MatProduced.Send(type, amount);
+                    if (remaining > 0 && refundPos != 0) {
+                        var spawned = EntityUtils.SpawnRawMaterial(type, remaining,
+                            refundPos, 0.1f, true, true);
+                        if (spawned != null) {
+                            remaining = 0;
+                        }
                     }
+                } catch (Exception ex) {
+                    D.LogEx(ex, "[FriendlyRobotCoreExtractionMod] Refund of {0} failed partway.",
+                        type?.NameT ?? "?");
                 }
+
                 if (remaining > 0) {
-                    D.Err("[FriendlyRobotCoreExtractionMod] Refund of {0} x{1} failed; the materials are lost.",
-                        type?.NameT ?? "?", remaining);
+                    D.Err("[FriendlyRobotCoreExtractionMod] Refund of {0} x{1} left {2} unit(s) unreturned; the materials are lost.",
+                        type?.NameT ?? "?", amount, remaining);
+                } else {
+                    try {
+                        s.Sig.MatProduced.Send(type, amount);
+                    } catch (Exception ex2) {
+                        D.LogEx(ex2, "[FriendlyRobotCoreExtractionMod] The refund signal for {0} x{1} failed.",
+                            type?.NameT ?? "?", amount);
+                    }
                 }
             }
-            takenTypes.Clear();
-            takenTotals.Clear();
         }
     }
 
@@ -574,6 +634,7 @@ namespace Game.FriendlyRobotCoreExtractionMod {
             BodyPartState stateBefore = null;
             try {
                 WeldedCoreRecovery.ExtractionInProgress = true;
+                WeldedCoreRecovery.CoreHandoverActive = true;
                 weldedFlags = slot.State.Flags;
                 removeDef = slot.InstalledDef;
                 stateBefore = slot.State;
@@ -610,6 +671,8 @@ namespace Game.FriendlyRobotCoreExtractionMod {
                     weldedFlags, stateCaptured, removeDef, stateBefore,
                     cost, refundPos, ex, ref failReason, ref __result);
             } finally {
+                WeldedCoreRecovery.CoreHandoverActive = false;
+                WeldedCoreRecovery.ExtractedCore = null;
                 WeldedCoreRecovery.ExtractionInProgress = false;
             }
         }
@@ -659,14 +722,20 @@ namespace Game.FriendlyRobotCoreExtractionMod {
 
             // If the vanilla call died before ejecting the Core, find it again: its
             // body part state instance is unique to the removed Core. Then send it
-            // through the standard out-port eject, same as the vanilla tail.
+            // through the same safe out-port eject the success path uses, with the
+            // auto-dispose guard active for the Core.
             var coreObj = FindExtractedCore(s, removeDef, stateBefore);
             if (coreObj != null && coreObj.IsActive) {
+                WeldedCoreRecovery.ExtractedCore = coreObj;
+                WeldedCoreRecovery.CoreHandoverActive = true;
                 try {
                     AccessTools.Method(typeof(BodyModSpotComp), "EjectRemovedPart")
                         ?.Invoke(__instance, new object[] { coreObj });
                 } catch (Exception ex2) {
                     D.LogEx(ex2, "Could not eject the extracted Core through the out port.");
+                } finally {
+                    WeldedCoreRecovery.ExtractedCore = null;
+                    WeldedCoreRecovery.CoreHandoverActive = false;
                 }
             }
 
@@ -753,6 +822,20 @@ namespace Game.FriendlyRobotCoreExtractionMod {
                 canFail = false;
             }
         }
+
+        // Capture the extracted Core object so the auto-dispose guard can
+        // recognize it while the vanilla eject runs. Inside the welded recovery
+        // the TryRemovePart opType comes from the component field (the Safe Core
+        // Extraction type set by LoadPatient); the literal Remove covers any
+        // other path that reaches the removal directly.
+        private static void Postfix(Obj spawnedPart, SurgicalOpType opType) {
+            if (!WeldedCoreRecovery.ExtractionInProgress) { return; }
+            var covered = (byte)opType == CoreExtractionIds.SafeCoreExtraction
+                || opType == SurgicalOpType.Remove;
+            if (!covered) { return; }
+            WeldedCoreRecovery.ExtractedCore =
+                spawnedPart != null && spawnedPart.IsActive ? spawnedPart : null;
+        }
     }
 
     // Safety net: even if another call path reaches the failure resolver with canFail=true,
@@ -777,6 +860,44 @@ namespace Game.FriendlyRobotCoreExtractionMod {
             }
             __result = SurgicalOpFailureType.None;
             D.Warn("[FriendlyRobotCoreExtractionMod] Suppressed Core extraction failure outcome.");
+            return false;
+        }
+    }
+
+    // The vanilla eject (BodyModSpotComp.EjectRemovedPart) orders auto-disposal for
+    // any part with an irreparable wound or a condition below 0.1, and the robotic
+    // Core carries a DisposableComp. A recovered welded Core must never be sent to
+    // a disposer because of its pre-existing condition: the whole point of the safe
+    // procedure is to hand the Core - with its mind, state, wounds and quality
+    // intact - back to the colony. The guard covers only the recovered Core object
+    // itself and only while the handover is in progress (the vanilla eject during
+    // the extraction, or the reconcile handler's own eject after an exception);
+    // orphaned parts and every other disposal flow keep vanilla behavior. The
+    // Disposable component stays on the object and the Core's state is never
+    // altered to dodge the check - the haul-to-disposer goal is simply not placed
+    // for this object in this window.
+    [HarmonyPatch]
+    internal static class SafeCoreNoAutoDisposePatch {
+        private static MethodInfo TargetMethod() {
+            return AccessTools.GetDeclaredMethods(typeof(DisposableComp))
+                .First(m => m.Name == "TryOrderDispose"
+                    && m.GetParameters().Length == 3
+                    && m.GetParameters()[0].ParameterType == typeof(bool)
+                    && m.GetParameters()[1].ParameterType == typeof(string).MakeByRefType()
+                    && m.GetParameters()[2].ParameterType == typeof(bool));
+        }
+
+        private static bool Prefix(DisposableComp __instance, ref bool __result) {
+            if (!WeldedCoreRecovery.ExtractionInProgress
+                    && !WeldedCoreRecovery.CoreHandoverActive) {
+                return true;
+            }
+            var obj = __instance?.Entity as Obj;
+            if (obj == null || obj != WeldedCoreRecovery.ExtractedCore) {
+                return true;
+            }
+            D.Warn("[FriendlyRobotCoreExtractionMod] Suppressed auto-dispose order for the recovered Core.");
+            __result = false;
             return false;
         }
     }
