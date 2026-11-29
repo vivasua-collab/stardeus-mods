@@ -11,7 +11,7 @@
 |---|---|
 | `edb976a` | Orbotron Slot Repair 0.2.2: mutation-safe material debit and exception-safe rollback |
 | `b09cd61` | Friendly Robot Core Extraction 0.2.2: mutation-safe debit and auto-dispose suppression for the recovered Core |
-| `%(report_sha)s` | Add ORBOTRON-SLOT-REPAIR-WELDED-04 report |
+| `d8533a0` | Add ORBOTRON-SLOT-REPAIR-WELDED-04 report |
 
 ## 1. Причина ошибки модификации `Inventory.Storages` и способ исправления (§1 ТЗ)
 
