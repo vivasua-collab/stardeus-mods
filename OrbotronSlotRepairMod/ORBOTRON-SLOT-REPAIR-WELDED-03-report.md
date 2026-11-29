@@ -11,7 +11,7 @@
 |---|---|
 | `69a6dac` | Orbotron Slot Repair 0.2.1: reservation-aware cost and transaction-safe welded recovery |
 | `46ed310` | Friendly Robot Core Extraction 0.2.1: transaction-safe welded Core recovery and honest plain-core button |
-| `0a285f7` | Add ORBOTRON-SLOT-REPAIR-WELDED-03 report |
+| `a9f8bc0` | Add ORBOTRON-SLOT-REPAIR-WELDED-03 report |
 
 ## 1. Что сделано (по разделам ТЗ)
 
