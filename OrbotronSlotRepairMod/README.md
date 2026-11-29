@@ -1,4 +1,4 @@
-# Orbotron Slot Repair (0.2.1)
+# Orbotron Slot Repair (0.2.2)
 
 Target game: **Stardeus 0.15.11**.
 
@@ -98,4 +98,5 @@ Do not test on the only copy of a valuable save. Removing mods that add operatio
 - The 0.1.2 welded-part extraction (non-destructive variant) required a fresh local build; see the report ORBOTRON-SLOT-REPAIR-WELDED-01-report.md for what was verified statically.
 - The 0.2.0 destructive recovery (cost, destruction, slot restore, welded-core exclusion) is a fresh local build: 0 errors / 5 known MSB3277 warnings. In-game validation is pending — see ORBOTRON-SLOT-REPAIR-WELDED-02-report.md.
 - The 0.2.1 transaction/exception fixes (reservation-aware cost counting, storage-independent rollback with pile respawn, post-extraction reconcile handler) are a fresh local build: 0 errors / 5 known MSB3277 warnings. In-game validation is pending — see ORBOTRON-SLOT-REPAIR-WELDED-03-report.md.
+- The 0.2.2 mutation-safe debit (stable storage-list snapshot for the check and the take — fully exhausting a pile removes it from the live list mid-iteration) and exception-safe rollback (a mid-transaction failure refunds what was taken and refuses the operation; the rollback ledger pops per type so nothing is refunded twice, and any unreturned remainder is logged with its exact amount) are a fresh local build: 0 errors / 5 known MSB3277 warnings. In-game validation is pending — see ORBOTRON-SLOT-REPAIR-WELDED-04-report.md.
 - `tools/stardeus validate`: **not run**.

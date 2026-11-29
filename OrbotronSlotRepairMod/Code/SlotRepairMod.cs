@@ -298,7 +298,11 @@ namespace Game.OrbotronSlotRepairMod {
     // Atomic material debit for destructive recovery, following the vanilla
     // all-or-nothing sale pattern (InventorySys.TrySell, STA-1693): count every
     // material first, then take; roll back if any take comes short, so storage is
-    // never left half spent.
+    // never left half spent. Both the check and the take run on a stable snapshot
+    // of the storage list, because fully taking a pile removes it from the live
+    // list mid-iteration (vanilla Exhaust -> RemoveFromInventory), and the whole
+    // debit is exception-safe: a mid-transaction failure refunds what was taken
+    // and refuses the operation.
     //
     // Reservation-aware by design: MatStorageComp.Available() stops subtracting
     // reservations once a storage holds more than 20 units of a type, so it is
@@ -373,38 +377,60 @@ namespace Game.OrbotronSlotRepairMod {
                 return false;
             }
 
-            foreach (var (type, amount) in costs) {
-                var available = 0;
-                foreach (var storage in storages) {
-                    available += UsableAmount(storage, type);
-                }
-                if (available < amount) {
-                    failReason = string.Format(SlotRepairIds.WeldedCostMissingKey.T(),
-                        $"{type.NameT} x{amount}");
-                    return false;
-                }
-            }
+            // Work on a stable snapshot of the storage list: fully taking a pile
+            // destroys it, and the vanilla UnstoredMatComp.Exhaust() ->
+            // RemoveFromInventory() removes that storage from the live
+            // Inventory.Storages list mid-iteration, which throws
+            // InvalidOperationException in a plain foreach. The snapshot fixes the
+            // storage set for both the pre-check and the take; an already
+            // destroyed storage simply reports a usable amount of 0 (UsableAmount
+            // checks Entity.IsActive), so the remaining storages keep being
+            // processed after a pile disappears.
+            var snapshot = storages.ToArray();
 
-            foreach (var (type, amount) in costs) {
-                var need = amount;
-                foreach (var storage in storages) {
-                    if (need < 1) { break; }
-                    // Same computation as the pre-check, so a reservation that
-                    // appeared in between cannot make this take overdraw.
-                    var avail = UsableAmount(storage, type);
-                    if (avail < 1) { continue; }
-                    var took = storage.Take(type, null, Mathf.Min(need, avail), null);
-                    if (took > 0) {
-                        RecordTake(type, took);
-                        need -= took;
+            try {
+                foreach (var (type, amount) in costs) {
+                    var available = 0;
+                    foreach (var storage in snapshot) {
+                        available += UsableAmount(storage, type);
+                    }
+                    if (available < amount) {
+                        failReason = string.Format(SlotRepairIds.WeldedCostMissingKey.T(),
+                            $"{type.NameT} x{amount}");
+                        return false;
                     }
                 }
-                if (need > 0) {
-                    Rollback(s, refundPos);
-                    failReason = string.Format(SlotRepairIds.WeldedCostMissingKey.T(),
-                        $"{type.NameT} x{amount}");
-                    return false;
+
+                foreach (var (type, amount) in costs) {
+                    var need = amount;
+                    foreach (var storage in snapshot) {
+                        if (need < 1) { break; }
+                        // Same computation as the pre-check, so a reservation that
+                        // appeared in between cannot make this take overdraw.
+                        var avail = UsableAmount(storage, type);
+                        if (avail < 1) { continue; }
+                        var took = storage.Take(type, null, Mathf.Min(need, avail), null);
+                        if (took > 0) {
+                            RecordTake(type, took);
+                            need -= took;
+                        }
+                    }
+                    if (need > 0) {
+                        failReason = string.Format(SlotRepairIds.WeldedCostMissingKey.T(),
+                            $"{type.NameT} x{amount}");
+                        Rollback(s, refundPos);
+                        return false;
+                    }
                 }
+            } catch (Exception ex) {
+                // The debit died mid-transaction (an unexpected failure while a
+                // pile was being exhausted or a storage was updating): refund
+                // whatever was already taken and refuse the operation - never
+                // continue half-spent, never report a completed consumption.
+                D.LogEx(ex, "[OrbotronSlotRepairMod] Material debit failed mid-transaction.");
+                Rollback(s, refundPos);
+                failReason = "The material debit was interrupted and rolled back; the recovery cannot continue.";
+                return false;
             }
 
             foreach (var (type, amount) in costs) {
@@ -422,47 +448,68 @@ namespace Game.OrbotronSlotRepairMod {
             }
         }
 
-        // Return everything taken, aggregated per material type. First through the
-        // colony storages that accept it, then - whatever no storage can take -
-        // as a fresh pile at the refund position (the hub's out port or the
-        // patient's position). A pile destroyed mid-operation (vanilla Exhaust)
-        // can no longer lose the refund: nothing here refers to the original
-        // storages.
+        // Return everything taken, aggregated per material type (in reverse take
+        // order). First through the colony storages that accept it, then - whatever
+        // no storage can take - as a fresh pile at the refund position (the hub's
+        // out port or the patient's position). A pile destroyed mid-operation
+        // (vanilla Exhaust) can no longer lose the refund: nothing here refers to
+        // the original storages.
+        //
+        // Never throws and never returns anything twice: each type is removed from
+        // the ledger before it is refunded, so a refund that fails is logged with
+        // the exact unreturned amount and a repeated Rollback call is a no-op.
         internal void Rollback(GameState s, int refundPos) {
             var storages = s?.Sys?.Inventory?.Storages;
-            foreach (var type in takenTypes) {
-                var remaining = takenTotals.TryGetValue(type, out var amount)
-                    ? amount : 0;
-                if (remaining < 1) { continue; }
-                if (storages != null) {
-                    foreach (var storage in storages) {
-                        if (remaining < 1) { break; }
-                        if (storage == null || !storage.Entity.IsActive) { continue; }
-                        // Same rule as the take: a carried pile is not a target.
-                        if (storage is UnstoredMatComp carried
-                                && !carried.IsTakeableWithoutWorker) {
-                            continue;
+            // Snapshot for the same reason as in TryConsume: refunding materials
+            // can spawn a fresh pile, which adds a storage to the live list.
+            var snapshot = storages?.ToArray();
+            while (takenTypes.Count > 0) {
+                var type = takenTypes[takenTypes.Count - 1];
+                takenTypes.RemoveAt(takenTypes.Count - 1);
+                var amount = takenTotals.TryGetValue(type, out var taken) ? taken : 0;
+                takenTotals.Remove(type);
+                if (amount < 1) { continue; }
+
+                var remaining = amount;
+                try {
+                    if (snapshot != null) {
+                        foreach (var storage in snapshot) {
+                            if (remaining < 1) { break; }
+                            if (storage == null || !storage.Entity.IsActive) { continue; }
+                            // Same rule as the take: a carried pile is not a target.
+                            if (storage is UnstoredMatComp carried
+                                    && !carried.IsTakeableWithoutWorker) {
+                                continue;
+                            }
+                            if (!storage.WillAccept(type, remaining, out var some)
+                                    && !some) { continue; }
+                            remaining = storage.Store(type, null, remaining, null);
                         }
-                        if (!storage.WillAccept(type, remaining, out var some)
-                                && !some) { continue; }
-                        remaining = storage.Store(type, null, remaining, null);
                     }
-                }
-                if (remaining > 0 && refundPos != 0) {
-                    var spawned = EntityUtils.SpawnRawMaterial(type, remaining,
-                        refundPos, 0.1f, true, true);
-                    if (spawned != null) {
-                        remaining = 0;
-                        s.Sig.MatProduced.Send(type, amount);
+                    if (remaining > 0 && refundPos != 0) {
+                        var spawned = EntityUtils.SpawnRawMaterial(type, remaining,
+                            refundPos, 0.1f, true, true);
+                        if (spawned != null) {
+                            remaining = 0;
+                        }
                     }
+                } catch (Exception ex) {
+                    D.LogEx(ex, "[OrbotronSlotRepairMod] Refund of {0} failed partway.",
+                        type?.NameT ?? "?");
                 }
+
                 if (remaining > 0) {
-                    D.Err("[OrbotronSlotRepairMod] Refund of {0} x{1} failed; the materials are lost.",
-                        type?.NameT ?? "?", remaining);
+                    D.Err("[OrbotronSlotRepairMod] Refund of {0} x{1} left {2} unit(s) unreturned; the materials are lost.",
+                        type?.NameT ?? "?", amount, remaining);
+                } else {
+                    try {
+                        s.Sig.MatProduced.Send(type, amount);
+                    } catch (Exception ex2) {
+                        D.LogEx(ex2, "[OrbotronSlotRepairMod] The refund signal for {0} x{1} failed.",
+                            type?.NameT ?? "?", amount);
+                    }
                 }
             }
-            takenTypes.Clear();
-            takenTotals.Clear();
         }
     }
 
