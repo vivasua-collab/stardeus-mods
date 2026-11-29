@@ -1,4 +1,4 @@
-# Orbotron Slot Repair (0.2.0)
+# Orbotron Slot Repair (0.2.1)
 
 Target game: **Stardeus 0.15.11**.
 
@@ -34,7 +34,7 @@ Unchanged since 0.1.0:
 - The target must have body species ID `Orbotron`, the research node must be unlocked, and the slot must hold an installed part whose state carries `BodyPartStateFlags.Welded` and whose type allows removal (`BodyPartFlags.Removable`).
 - **Core slots are excluded**: a part that holds a mind, or whose slot type is `Core`, never gets this operation. A welded Core can only leave through the separate FriendlyRobotCoreExtractionMod **Safe Core Extraction** procedure, so the two mods never offer competing buttons for the same slot.
 - The operation costs **a quarter of a fresh Orbotron**. The exact amount is derived at runtime from the Orbotron crafting recipe (`Craftable.All`, product `Beings/Orbotron01`) — per material, rounded up. With the 0.15.11b recipe that is: 1× Titanium Plate, 3× Gears, 1× Lead Plate, 1× Silicon Wafer, 3× Transistors, 2× Microchips, 2× Copper Wire.
-- The materials are verified and consumed **at the Assembly Hub when the operation completes**, not when the window is opened or the order queued. The check counts `Available()` per storage (reservations respected) and consumes all-or-nothing: the full set is counted first, then taken; if any take comes short, everything is rolled back. A shortfall aborts the operation with a localized message and leaves the part welded, installed and untouched.
+- The materials are verified and consumed **at the Assembly Hub when the operation completes**, not when the window is opened or the order queued. The check counts only **unreserved** units per storage (materials already reserved for other jobs, and material piles a worker is carrying, are never taken) and consumes all-or-nothing: the full set is counted first, then taken; if any take comes short, everything is rolled back — refunded into colony storages, with anything that does not fit spawning as a fresh material pile at the hub's out port. A shortfall aborts the operation with a localized message and leaves the part welded, installed and untouched.
 - The operation takes **twice as long** as a regular part replacement. The multiplier is applied around each progress tick; the operator efficiency, hub speed upgrades and the `BodyPartReplacementDurationHours` tunable keep working as in vanilla.
 - At the Assembly Hub the operation temporarily lifts only the `Welded` flag so the vanilla `CanRemovePart()` check passes, then performs the **standard** `BodyPartSlot.TryRemovePart` with the surgical failure roll disabled (`canFail: false`) — the extraction cannot weld the part again or roll any other complication.
 - **The extracted part is destroyed** through the standard object destruction (`S.Objs.Destroy`). It does not appear at the hub out port. Wounds, quality and remaining flags of the part are irrelevant because the part is condemned.
@@ -97,4 +97,5 @@ Do not test on the only copy of a valuable save. Removing mods that add operatio
 - The previous unrestricted repair operation was confirmed by the user to complete in-game.
 - The 0.1.2 welded-part extraction (non-destructive variant) required a fresh local build; see the report ORBOTRON-SLOT-REPAIR-WELDED-01-report.md for what was verified statically.
 - The 0.2.0 destructive recovery (cost, destruction, slot restore, welded-core exclusion) is a fresh local build: 0 errors / 5 known MSB3277 warnings. In-game validation is pending — see ORBOTRON-SLOT-REPAIR-WELDED-02-report.md.
+- The 0.2.1 transaction/exception fixes (reservation-aware cost counting, storage-independent rollback with pile respawn, post-extraction reconcile handler) are a fresh local build: 0 errors / 5 known MSB3277 warnings. In-game validation is pending — see ORBOTRON-SLOT-REPAIR-WELDED-03-report.md.
 - `tools/stardeus validate`: **not run**.

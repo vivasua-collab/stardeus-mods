@@ -297,27 +297,41 @@ namespace Game.OrbotronSlotRepairMod {
 
     // Atomic material debit for destructive recovery, following the vanilla
     // all-or-nothing sale pattern (InventorySys.TrySell, STA-1693): count every
-    // material first (Available already respects reservations), then take; roll
-    // back in reverse if any take comes short, so storage is never left half spent.
+    // material first, then take; roll back if any take comes short, so storage is
+    // never left half spent.
+    //
+    // Reservation-aware by design: MatStorageComp.Available() stops subtracting
+    // reservations once a storage holds more than 20 units of a type, so it is
+    // never used here. Both the pre-check and the take go through UsableAmount
+    // (raw count minus reservations, floored at zero) and the take is capped at
+    // that amount, so a reserved unit can never be consumed. A material pile that
+    // a worker is carrying is neither counted nor taken: its carrier may spend it
+    // elsewhere before the surgery completes.
+    //
+    // The rollback does not depend on the storages the materials were taken from
+    // (an exhausted pile is destroyed by the vanilla Exhaust() between take and
+    // rollback): the refund goes to any active colony storage that accepts the
+    // material, and whatever no storage takes is spawned as a fresh pile through
+    // the standard EntityUtils.SpawnRawMaterial near the hub's out port. Nothing
+    // is silently lost, and a partial take is refunded in full.
     internal sealed class WeldedRecoveryCost {
-        private readonly struct TakeEntry {
-            internal readonly IMatStorage Storage;
-            internal readonly MatType Type;
-            internal readonly int Amount;
+        private readonly List<MatType> takenTypes = new();
+        private readonly Dictionary<MatType, int> takenTotals = new();
 
-            internal TakeEntry(IMatStorage storage, MatType type, int amount) {
-                Storage = storage;
-                Type = type;
-                Amount = amount;
+        // The only place a usable material amount is computed, shared by the
+        // pre-check and the take.
+        private static int UsableAmount(IMatStorage storage, MatType type) {
+            if (storage == null || !storage.Entity.IsActive) { return 0; }
+            if (storage is UnstoredMatComp pile && !pile.IsTakeableWithoutWorker) {
+                return 0;
             }
+            var raw = storage.AvailableWithoutReservation(type);
+            if (raw < 1) { return 0; }
+            return Mathf.Max(0, raw - storage.ReservedAmt(type));
         }
 
-        private readonly List<TakeEntry> taken = new();
-
-        internal bool ConsumedAnything => taken.Count > 0;
-
         internal bool TryConsume(GameState s, string productDefId, float fraction,
-                out string failReason) {
+                int refundPos, out string failReason) {
             failReason = null;
             if (s == null || s.Sys?.Inventory == null) {
                 failReason = "No material storage system is available.";
@@ -362,8 +376,7 @@ namespace Game.OrbotronSlotRepairMod {
             foreach (var (type, amount) in costs) {
                 var available = 0;
                 foreach (var storage in storages) {
-                    if (storage == null || !storage.Entity.IsActive) { continue; }
-                    available += storage.Available(type);
+                    available += UsableAmount(storage, type);
                 }
                 if (available < amount) {
                     failReason = string.Format(SlotRepairIds.WeldedCostMissingKey.T(),
@@ -376,17 +389,18 @@ namespace Game.OrbotronSlotRepairMod {
                 var need = amount;
                 foreach (var storage in storages) {
                     if (need < 1) { break; }
-                    if (storage == null || !storage.Entity.IsActive) { continue; }
-                    var avail = storage.Available(type);
+                    // Same computation as the pre-check, so a reservation that
+                    // appeared in between cannot make this take overdraw.
+                    var avail = UsableAmount(storage, type);
                     if (avail < 1) { continue; }
                     var took = storage.Take(type, null, Mathf.Min(need, avail), null);
                     if (took > 0) {
-                        taken.Add(new TakeEntry(storage, type, took));
+                        RecordTake(type, took);
                         need -= took;
                     }
                 }
                 if (need > 0) {
-                    Rollback(s);
+                    Rollback(s, refundPos);
                     failReason = string.Format(SlotRepairIds.WeldedCostMissingKey.T(),
                         $"{type.NameT} x{amount}");
                     return false;
@@ -399,23 +413,56 @@ namespace Game.OrbotronSlotRepairMod {
             return true;
         }
 
-        // Return everything taken, in reverse order. A remainder means a storage
-        // filled up mid-rollback - logged, nothing else can be done about it.
-        internal void Rollback(GameState s) {
-            for (var i = taken.Count - 1; i >= 0; i--) {
-                var entry = taken[i];
-                if (entry.Storage == null || !entry.Storage.Entity.IsActive) {
-                    D.Warn("[OrbotronSlotRepairMod] Rollback skipped an inactive storage for {0}.",
-                        entry.Type?.NameT ?? "?");
-                    continue;
+        private void RecordTake(MatType type, int amount) {
+            if (takenTotals.TryGetValue(type, out var current)) {
+                takenTotals[type] = current + amount;
+            } else {
+                takenTypes.Add(type);
+                takenTotals[type] = amount;
+            }
+        }
+
+        // Return everything taken, aggregated per material type. First through the
+        // colony storages that accept it, then - whatever no storage can take -
+        // as a fresh pile at the refund position (the hub's out port or the
+        // patient's position). A pile destroyed mid-operation (vanilla Exhaust)
+        // can no longer lose the refund: nothing here refers to the original
+        // storages.
+        internal void Rollback(GameState s, int refundPos) {
+            var storages = s?.Sys?.Inventory?.Storages;
+            foreach (var type in takenTypes) {
+                var remaining = takenTotals.TryGetValue(type, out var amount)
+                    ? amount : 0;
+                if (remaining < 1) { continue; }
+                if (storages != null) {
+                    foreach (var storage in storages) {
+                        if (remaining < 1) { break; }
+                        if (storage == null || !storage.Entity.IsActive) { continue; }
+                        // Same rule as the take: a carried pile is not a target.
+                        if (storage is UnstoredMatComp carried
+                                && !carried.IsTakeableWithoutWorker) {
+                            continue;
+                        }
+                        if (!storage.WillAccept(type, remaining, out var some)
+                                && !some) { continue; }
+                        remaining = storage.Store(type, null, remaining, null);
+                    }
                 }
-                var remainder = entry.Storage.Store(entry.Type, null, entry.Amount, null);
-                if (remainder > 0) {
-                    D.Warn("[OrbotronSlotRepairMod] Rollback of {0} x{1} left {2} unstored.",
-                        entry.Type?.NameT ?? "?", entry.Amount, remainder);
+                if (remaining > 0 && refundPos != 0) {
+                    var spawned = EntityUtils.SpawnRawMaterial(type, remaining,
+                        refundPos, 0.1f, true, true);
+                    if (spawned != null) {
+                        remaining = 0;
+                        s.Sig.MatProduced.Send(type, amount);
+                    }
+                }
+                if (remaining > 0) {
+                    D.Err("[OrbotronSlotRepairMod] Refund of {0} x{1} failed; the materials are lost.",
+                        type?.NameT ?? "?", remaining);
                 }
             }
-            taken.Clear();
+            takenTypes.Clear();
+            takenTotals.Clear();
         }
     }
 
@@ -534,26 +581,40 @@ namespace Game.OrbotronSlotRepairMod {
             var s = AccessTools.Field(__instance.GetType(), "S")
                 ?.GetValue(__instance) as GameState;
 
+            // Where refunded materials go if no storage takes them back: the
+            // hub's out port, else the patient's position.
+            var refundPos = ResolveRefundPos(__instance, patient);
+
             // Materials are verified and consumed before any slot change, so a
             // shortfall leaves the part welded, installed and completely untouched.
             var cost = new WeldedRecoveryCost();
             if (!cost.TryConsume(s, SlotRepairIds.OrbotronProductDefId,
-                    SlotRepairIds.WeldedRemovalCostFraction, out var costFail)) {
+                    SlotRepairIds.WeldedRemovalCostFraction, refundPos, out var costFail)) {
                 failReason = costFail ?? T.OperationFailed;
                 SetOutcome(ref __result, 2);
                 return false;
             }
 
-            var weldedFlags = slot.State.Flags;
-            var operatable = AccessTools.Field(typeof(BodyModSpotComp), "operatable")
-                ?.GetValue(__instance) as OperatableDeviceComp;
-            var worker = operatable?.Operator?.Data;
-            var wasAlive = slot.Body.IsAlive;
-
+            // Everything from the successful debit on is one transaction: the
+            // captures, the vanilla removal, the death notice, the orphan detach,
+            // the destruction and the slot restore all run inside the try, and any
+            // exception lands in the reconcile handler - which reads the actual
+            // slot state instead of trusting which line threw.
+            BodyPartStateFlags weldedFlags = default;
+            var stateCaptured = false;
             Obj spawnedPart = null;
-            var extracted = false;
-            var orphansDone = false;
+            BodyPartDef removeDef = null;
+            BodyPartState stateBefore = null;
             try {
+                weldedFlags = slot.State.Flags;
+                removeDef = slot.InstalledDef;
+                stateBefore = slot.State;
+                stateCaptured = true;
+                var operatable = AccessTools.Field(typeof(BodyModSpotComp), "operatable")
+                    ?.GetValue(__instance) as OperatableDeviceComp;
+                var worker = operatable?.Operator?.Data;
+                var wasAlive = slot.Body.IsAlive;
+
                 // Lift only the Welded bit for the duration of the vanilla call:
                 // CanRemovePart otherwise rejects welded parts. canFail:false keeps
                 // the surgical failure roll out, so the extraction cannot weld the
@@ -562,17 +623,11 @@ namespace Game.OrbotronSlotRepairMod {
                 var removed = slot.TryRemovePart(s, out spawnedPart, worker,
                     false, out _, false, (SurgicalOpType)SlotRepairIds.RemoveWeldedPart);
                 if (!removed) {
-                    // The part is still installed: refund and restore the welded
-                    // status exactly as it was - nothing was gained, nothing lost.
-                    cost.Rollback(s);
-                    if (slot.InstalledDef != null && slot.State != null) {
-                        slot.State.Flags = weldedFlags;
-                    }
-                    failReason = T.OperationFailed;
-                    SetOutcome(ref __result, 2);
-                    return false;
+                    return ReconcileFailedRemoval(s, __instance, slot, slotId,
+                        weldedFlags, stateCaptured, removeDef, stateBefore,
+                        spawnedPart, cost, refundPos, null,
+                        ref failReason, ref __result);
                 }
-                extracted = true;
 
                 // Mirror the vanilla Remove finalize tail: the death notice first,
                 // then the orphaned child parts detach through the vanilla path.
@@ -584,7 +639,6 @@ namespace Game.OrbotronSlotRepairMod {
                 }
                 AccessTools.Method(typeof(BodyModSpotComp), "EjectOrphanedParts")
                     ?.Invoke(__instance, new object[] { slot });
-                orphansDone = true;
 
                 // Destructive recovery: destroy the extracted part through the
                 // standard object destruction. It is not ejected to the out port.
@@ -605,37 +659,109 @@ namespace Game.OrbotronSlotRepairMod {
                 SetOutcome(ref __result, 1);
                 return false;
             } catch (Exception ex) {
+                return ReconcileFailedRemoval(s, __instance, slot, slotId,
+                    weldedFlags, stateCaptured, removeDef, stateBefore,
+                    spawnedPart, cost, refundPos, ex, ref failReason, ref __result);
+            }
+        }
+
+        // One reconcile handler for every failure after the debit: the vanilla
+        // removal returning false, or any exception thrown by the captures, the
+        // removal itself, the death notice, the orphan detach, the destruction or
+        // the slot restore. It decides from the actual slot state: an exception
+        // inside TryRemovePart can leave the slot emptied even though the call
+        // never returned normally.
+        private static bool ReconcileFailedRemoval(GameState s, object __instance,
+                BodyPartSlot slot, string slotId, BodyPartStateFlags weldedFlags,
+                bool stateCaptured, BodyPartDef removeDef, BodyPartState stateBefore,
+                Obj spawnedPart, WeldedRecoveryCost cost, int refundPos, Exception ex,
+                ref string failReason, ref object __result) {
+            if (ex != null) {
                 D.LogEx(ex, "Welded part recovery failed for slot {0}", slotId);
-                if (!extracted) {
-                    // Extraction did not happen: refund and restore the welded
-                    // status if the part is still installed. Flags never go back
-                    // into an empty slot.
-                    cost.Rollback(s);
-                    if (slot.InstalledDef != null && slot.State != null) {
-                        slot.State.Flags = weldedFlags;
-                    }
-                } else {
-                    // Extraction happened: the materials stay spent and the part is
-                    // condemned - finish the cleanup instead of leaving it halfway.
-                    if (!orphansDone) {
-                        AccessTools.Method(typeof(BodyModSpotComp), "EjectOrphanedParts")
-                            ?.Invoke(__instance, new object[] { slot });
-                    }
-                    try {
-                        if (spawnedPart != null && spawnedPart.IsActive) {
-                            s?.Objs.Destroy(spawnedPart, true);
-                        }
-                    } catch (Exception ex2) {
-                        D.LogEx(ex2, "Could not destroy the extracted welded part.");
-                    }
-                    if (slot.IsDestroyed && slot.IsPartRemoved && slot.InstalledDef == null) {
-                        slot.IsDestroyed = false;
-                    }
+            }
+
+            var emptied = slot.IsPartRemoved && slot.InstalledDef == null;
+            if (!emptied) {
+                // Nothing was extracted: refund in full and restore the welded
+                // status if the part is still installed. Flags never go back
+                // into an empty slot. The restore only runs when the original
+                // flags were actually captured - if the capture itself died,
+                // nothing was modified and there is nothing to put back.
+                cost.Rollback(s, refundPos);
+                if (stateCaptured && slot.InstalledDef != null && slot.State != null) {
+                    slot.State.Flags = weldedFlags;
                 }
                 failReason = T.OperationFailed;
                 SetOutcome(ref __result, 2);
                 return false;
             }
+
+            // The slot was actually emptied - the extraction happened even though
+            // the vanilla call did not return normally. The spent materials stay
+            // spent (the part is gone and condemned), the welded flag is never
+            // written into the empty slot, and the remaining cleanup finishes here.
+            try {
+                AccessTools.Method(typeof(BodyModSpotComp), "EjectOrphanedParts")
+                    ?.Invoke(__instance, new object[] { slot });
+            } catch (Exception ex2) {
+                D.LogEx(ex2, "Could not detach the orphaned child parts.");
+            }
+
+            // Finish the destruction of the extracted part. If the vanilla call
+            // died before handing the object out, find it again: its body part
+            // state instance is unique to the removed part.
+            if (spawnedPart == null || !spawnedPart.IsActive) {
+                spawnedPart = FindExtractedPart(s, removeDef, stateBefore);
+            }
+            try {
+                if (spawnedPart != null && spawnedPart.IsActive) {
+                    s?.Objs.Destroy(spawnedPart, true);
+                }
+            } catch (Exception ex2) {
+                D.LogEx(ex2, "Could not destroy the extracted welded part.");
+            }
+
+            // Restore the emptied slot for reuse, the same way the success path does.
+            if (slot.IsDestroyed && slot.IsPartRemoved && slot.InstalledDef == null) {
+                slot.IsDestroyed = false;
+                AccessTools.Method(slot.Body.GetType(), "CheckCondition")
+                    ?.Invoke(slot.Body, new object[] { false });
+            }
+
+            failReason = T.OperationFailed;
+            SetOutcome(ref __result, 2);
+            return false;
+        }
+
+        // The vanilla call died before handing out the extracted object. The part
+        // object carries the removed part's unique BodyPartState instance
+        // (ObjData.BodyPartState), so it can be found again through the object
+        // definition associated with the removed BodyPartDef.
+        private static Obj FindExtractedPart(GameState s, BodyPartDef removeDef,
+                BodyPartState stateBefore) {
+            if (s?.Map == null || removeDef?.Def == null || stateBefore == null) {
+                return null;
+            }
+            if (!s.Map.TryAllByDef(removeDef.Def, out var byDef) || byDef == null) {
+                return null;
+            }
+            foreach (var entity in byDef.Values) {
+                if (entity is Obj obj && obj.IsActive && obj.Data != null
+                        && obj.Data.BodyPartState == stateBefore
+                        && obj.Data.BodyPart == removeDef) {
+                    return obj;
+                }
+            }
+            return null;
+        }
+
+        private static int ResolveRefundPos(object __instance, Being patient) {
+            try {
+                var device = __instance as BodyModSpotComp;
+                var outPort = device?.Tile?.Transform?.OutPort ?? 0;
+                if (outPort != 0) { return outPort; }
+            } catch { /* reflection-free access; fall through on any surprise */ }
+            return patient?.PosIdx ?? 0;
         }
     }
 }
